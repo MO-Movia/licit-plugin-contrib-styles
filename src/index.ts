@@ -12,6 +12,8 @@ import {
   getMarkByStyleName,
   applyLineStyle,
   applyStyleToEachNode,
+  applyToNodesReversed,
+  findCurrentNodePosition,
 } from './CustomStyleCommand';
 import {
   getCustomStyleByName,
@@ -66,10 +68,10 @@ export class CustomstylePlugin extends Plugin {
     let loaded = false;
     const chunkBudgetMs = options?.chunkBudgetMs ?? DEFAULT_CHUNK_BUDGET_MS;
     const chunkIdleMs = options?.chunkIdleMs ?? DEFAULT_CHUNK_IDLE_MS;
-    // Internal continuation position for time-based batched style application.
+    // Internal continuation boundary for time-based batched style application.
     // Replaces the old STYLE_CHUNK_START_POS transaction meta. When non-null,
-    // appendTransaction knows it should resume style application from this pos.
-    let resumePos: number | null = null;
+    // appendTransaction knows it should resume style application up to this pos.
+    let resumeEndPos: number | null = null;
 
     // Schedule the next time-based style batch. Uses setTimeout(0) to yield
     // to the browser (pending user input is processed first). During initial
@@ -99,7 +101,7 @@ export class CustomstylePlugin extends Plugin {
           styleChunkTimer = setTimeout(tick, chunkIdleMs) as unknown as number;
           return;
         }
-        resumePos = nextPos;
+        resumeEndPos = nextPos;
         const hadFocus =
           typeof csview.hasFocus === 'function' ? csview.hasFocus() : false;
         const continuationTr = csview.state.tr.setMeta('addToHistory', false);
@@ -176,11 +178,12 @@ export class CustomstylePlugin extends Plugin {
       appendTransaction: (transactions, prevState, nextState) => {
         let tr = null;
         const ref = { firstTime, loaded };
-        const isChunking = resumePos !== null;
+        const isChunking = resumeEndPos !== null;
         if (!loaded || isChunking) {
-          const startPos = isChunking ? resumePos : 0;
+          const startPos = 0;
+          const endPos = isChunking ? resumeEndPos : undefined;
           if (isChunking) {
-            resumePos = null;
+            resumeEndPos = null;
           }
           tr = onInitAppendTransaction(
             ref,
@@ -188,7 +191,8 @@ export class CustomstylePlugin extends Plugin {
             nextState,
             startPos,
             chunkBudgetMs,
-            scheduleNextChunk
+            scheduleNextChunk,
+            endPos
           );
           if (tr?.docChanged) {
             tr.setMeta('styleInitialLoad', true);
@@ -265,12 +269,13 @@ export function onInitAppendTransaction(
   nextState,
   startPos = 0,
   budgetMs = DEFAULT_CHUNK_BUDGET_MS,
-  scheduleNext = null
+  scheduleNext = null,
+  endPos?: number
 ) {
   ref.loaded = isStylesLoaded();
   if (ref.loaded) {
     tr ??= nextState.tr;
-    const result = applyStylesTimeBatched(nextState, startPos, budgetMs);
+    const result = applyStylesTimeBatched(nextState, startPos, budgetMs, endPos);
     const chunkTr = preserveSelectionAfterChunk(result.tr, nextState.selection);
 
     if (!result.done && scheduleNext) {
@@ -370,6 +375,16 @@ export function onUpdateAppendTransaction(
     let node2 = null;
     let demoPos = null;
     let node1 = null;
+    const pasteJobs: {
+      applyToEachNode: boolean;
+      setMarkup: boolean;
+      styleName: string;
+      node;
+      startPos: number;
+      endPos: number;
+      newattrs;
+      styleProp;
+    }[] = [];
     for (let index = 0; index < slice1.content.childCount; index++) {
       if (
         !(
@@ -403,23 +418,22 @@ export function onUpdateAppendTransaction(
         }
 
         if (!node1.content?.content[0]?.attrs) {
-          const opt = 1;
           if (node2?.type?.name === 'table') {
             const styleName =
               slice1.content.content[index].attrs.styleName ?? 'Normal';
             const node = nextState.tr.doc.nodeAt(_startPos);
             const len = node.nodeSize;
             _endPos = _startPos + len;
-            tr = applyLatestStyle(
+            pasteJobs.push({
+              applyToEachNode: false,
+              setMarkup: false,
               styleName,
-              nextState,
-              tr,
               node,
-              _startPos,
-              _endPos,
-              null,
-              opt
-            );
+              startPos: _startPos,
+              endPos: _endPos,
+              newattrs: null,
+              styleProp: null,
+            });
           } else {
             if (index === 0) {
               _startPos = csview.state.selection.from - 1;
@@ -433,50 +447,66 @@ export function onUpdateAppendTransaction(
             styleName = styleName ?? RESERVED_STYLE_NONE;
             const len = node.nodeSize;
             _endPos = _startPos + len;
-            tr = applyLatestStyle(
-              styleName ?? '',
-              nextState,
-              tr,
-              node,
-              _startPos,
-              _endPos - 1,
-              null,
-              opt
-            );
             const newattrs = { ...node.attrs };
             newattrs.styleName = styleName;
-            tr = tr.setNodeMarkup(_startPos, undefined, newattrs);
+            pasteJobs.push({
+              applyToEachNode: false,
+              setMarkup: true,
+              styleName,
+              node,
+              startPos: _startPos,
+              endPos: _endPos - 1,
+              newattrs,
+              styleProp: null,
+            });
           }
         } else {
-          if (node2.type.name === 'table') {
-            const styleName = node1.attrs.styleName ?? 'Normal';
-            const node = nextState.tr.doc.nodeAt(_startPos);
-            const len = node.nodeSize;
-            const endPos = _startPos + len;
-            const styleProp = getCustomStyleByName(styleName);
-            tr = applyStyleToEachNode(
-              nextState,
-              _startPos,
-              endPos,
-              tr,
-              styleProp,
-              styleName
-            );
-          } else {
-            const styleName = node1.attrs.styleName ?? 'Normal';
-            const node = nextState.tr.doc.nodeAt(_startPos);
-            const len = node.nodeSize;
-            const endPos = _startPos + len;
-            const styleProp = getCustomStyleByName(styleName);
-            tr = applyStyleToEachNode(
-              nextState,
-              _startPos,
-              endPos,
-              tr,
-              styleProp,
-              styleName
-            );
-          }
+          const styleName = node1.attrs.styleName ?? 'Normal';
+          const node = nextState.tr.doc.nodeAt(_startPos);
+          const len = node.nodeSize;
+          const endPos = _startPos + len;
+          const styleProp = getCustomStyleByName(styleName);
+          pasteJobs.push({
+            applyToEachNode: true,
+            setMarkup: false,
+            styleName,
+            node,
+            startPos: _startPos,
+            endPos,
+            newattrs: null,
+            styleProp,
+          });
+        }
+      }
+    }
+    // Applying a style can restructure list nodes and shift every position
+    // after it, so the collected paste jobs must run in reverse document
+    // order; otherwise later jobs use stale positions and corrupt the list.
+    const opt = 1;
+    for (let index = pasteJobs.length - 1; index >= 0; index--) {
+      const job = pasteJobs[index];
+      if (job.applyToEachNode) {
+        tr = applyStyleToEachNode(
+          nextState,
+          job.startPos,
+          job.endPos,
+          tr,
+          job.styleProp,
+          job.styleName
+        );
+      } else {
+        tr = applyLatestStyle(
+          job.styleName ?? '',
+          nextState,
+          tr,
+          job.node,
+          job.startPos,
+          job.endPos,
+          null,
+          opt
+        );
+        if (job.setMarkup) {
+          tr = tr.setNodeMarkup(job.startPos, undefined, job.newattrs);
         }
       }
     }
@@ -561,64 +591,78 @@ export function remapCounterFlags(tr) {
 
 export function applyStyles(state: EditorState, tr?: Transform) {
   tr ??= state.tr;
+  const candidates: Array<{ node: Node; pos: number }> = [];
   tr?.doc?.descendants(function (child, pos) {
     const contentLen = child.content.size;
     if (haveEligibleChildren(child, contentLen)) {
-      const docLen = tr.doc.content.size;
-      // Validate end position.
-      const end = Math.min(pos + contentLen, docLen);
-      // check if the loaded document's para have valid styleName
-      const styleName = child.attrs.styleName ?? RESERVED_STYLE_NONE;
-      tr = applyLatestStyle(styleName, state, tr, child, pos, end);
+      candidates.push({ node: child, pos });
     }
   });
-  return tr;
+  return applyToNodesReversed(tr, candidates, (currentTr, node, pos) => {
+    const docLen = currentTr.doc.content.size;
+    // Validate end position.
+    const end = Math.min(pos + node.content.size, docLen);
+    // check if the loaded document's para have valid styleName
+    const styleName = node.attrs.styleName ?? RESERVED_STYLE_NONE;
+    return applyLatestStyle(styleName, state, currentTr, node, pos, end);
+  });
 }
 
-
-// Apply styles using a time-based budget. Processes nodes from startPos until
-// the time budget (budgetMs) is exhausted, then returns the last processed
-// position so the caller can schedule the next batch.
+// Apply styles using a time-based budget.
 export function applyStylesTimeBatched(
   state: EditorState,
   startPos: number = 0,
-  budgetMs: number = DEFAULT_CHUNK_BUDGET_MS
+  budgetMs: number = DEFAULT_CHUNK_BUDGET_MS,
+  endPos?: number
 ): { tr: Transform; lastPos: number; done: boolean } {
   let tr: Transform = state.tr;
-  const docSize = tr.doc.content.size;
+  const scanEnd = Math.min(endPos ?? tr.doc.content.size, tr.doc.content.size);
   const startTime = Date.now();
-  let lastPos = startPos;
-  let stopped = false;
+  const candidates: Array<{ node: Node; pos: number }> = [];
 
-  tr.doc.nodesBetween(startPos, docSize, (child, pos) => {
-    if (stopped || pos < startPos) {
+  if (scanEnd > startPos) {
+    tr.doc.nodesBetween(startPos, scanEnd, (child, pos) => {
+      if (pos < startPos) {
+        return true;
+      }
+      if (haveEligibleChildren(child, child.content.size)) {
+        candidates.push({ node: child, pos });
+        return false;
+      }
       return true;
-    }
-    // Check time budget after each eligible node. If exceeded, stop
-    // processing — remaining nodes will be handled in the next batch.
-    if (Date.now() - startTime >= budgetMs) {
+    });
+  }
+
+  let stopped = false;
+  let processedCount = 0;
+  let nextEndPos = scanEnd;
+  for (let index = candidates.length - 1; index >= 0; index--) {
+    const candidate = candidates[index];
+    if (processedCount > 0 && Date.now() - startTime >= budgetMs) {
       stopped = true;
-      return false;
+      nextEndPos = candidate.pos + candidate.node.nodeSize;
+      break;
     }
 
-    const contentLen = child.content.size;
-    if (haveEligibleChildren(child, contentLen)) {
-      const docLen = tr.doc.content.size;
-      const end = Math.min(pos + contentLen, docLen);
-      const styleName = child.attrs?.styleName ?? RESERVED_STYLE_NONE;
-      tr = applyLatestStyle(styleName, state, tr, child, pos, end);
-      lastPos = Math.max(lastPos, pos + child.nodeSize);
-      // Don't descend into the paragraph's inline/text children —
-      // applyLatestStyle already handled its content.
-      return false;
+    const currentPos = findCurrentNodePosition(tr, candidate.node, candidate.pos);
+    if (currentPos === null) {
+      continue;
     }
-    return true;
-  });
+    const currentNode = tr.doc.nodeAt(currentPos);
+    if (!currentNode || !haveEligibleChildren(currentNode, currentNode.content.size)) {
+      continue;
+    }
+    const docLen = tr.doc.content.size;
+    const end = Math.min(currentPos + currentNode.content.size, docLen);
+    const styleName = currentNode.attrs?.styleName ?? RESERVED_STYLE_NONE;
+    tr = applyLatestStyle(styleName, state, tr, currentNode, currentPos, end);
+    processedCount++;
+  }
 
   const done = !stopped;
   return {
     tr,
-    lastPos: done ? docSize : lastPos,
+    lastPos: done ? scanEnd : nextEndPos,
     done,
   };
 }

@@ -206,8 +206,11 @@ function getCustomStyleCommandsEx(
       commands.push(new ParagraphSpacingCommand(customStyle[property], false));
       break;
     case INDENT:
-      if (0 < customStyle[property]) {
-        commands.push(new IndentCommand(customStyle[property]));
+      // When "Based On Level" is selected the level-based command below is
+      // authoritative; the indent property is only a dormant leftover of the
+      // "Specified" radio option and must not produce a competing command.
+      if (!customStyle[LEVELBASEDINDENT] && 0 < customStyle[property]) {
+        commands.push(new IndentCommand(Number(customStyle[property]), { mode: 'absolute' }));
       }
       break;
 
@@ -215,7 +218,7 @@ function getCustomStyleCommandsEx(
       // [FS] IRAD-1162 2021-1-25
       // Bug fix: indent not working along with level
       if (customStyle[property] && customStyle[LEVEL] && Number(customStyle[LEVEL]) > 0) {
-        commands.push(new IndentCommand(customStyle[LEVEL]));
+        commands.push(new IndentCommand(Number(customStyle[LEVEL]), { mode: 'absolute' }));
       }
       break;
     default:
@@ -940,6 +943,31 @@ function nodeAlreadyStyled(node: Node, expectedMarks: Mark[]): boolean {
   return !hasTextChildren || allCorrect;
 }
 
+function normalizedIndentValue(value: unknown): unknown {
+  const numericValue = Number(value);
+  return Number.isFinite(numericValue) ? numericValue : value;
+}
+
+function restoreSelectionAfterStyle(state: EditorState, tr: Transform) {
+  const originalSelectionPos = state.selection?.from;
+  try {
+    if (state.selection && !state.selection.empty) {
+      const newFrom = tr.mapping.map(state.selection.from);
+      const newTo = tr.mapping.map(state.selection.to);
+      if (newFrom <= tr.doc.content.size && newTo <= tr.doc.content.size) {
+        (tr as Transaction).setSelection(TextSelection.create(tr.doc, newFrom, newTo));
+      }
+    } else if (
+      typeof originalSelectionPos === 'number' &&
+      originalSelectionPos <= tr.doc.content.size
+    ) {
+      (tr as Transaction).setSelection(TextSelection.create(tr.doc, originalSelectionPos));
+    }
+  } catch {
+    return;
+  }
+}
+
 function applyStyleEx(
   styleProp: Style,
   styleName: string,
@@ -965,6 +993,8 @@ function applyStyleEx(
 
   if (styleProp?.styles) {
     const _commands = getCachedStyleCommands(styleName, styleProp.styles);
+    const indentCommands = _commands.filter((element) => element instanceof IndentCommand);
+    const formattingCommands = _commands.filter((element) => !(element instanceof IndentCommand));
     const newattrs = { ...node.attrs };
 
     // Indent overriding not working on a paragraph where custom style is applied
@@ -1018,11 +1048,11 @@ function applyStyleEx(
           // using the overriddenIndent property we can find indent style overrided or not
 
           if (String(node?.attrs?.overriddenIndent) === 'true') {
-            newattrs.indent = node.attrs.overriddenIndentValue;
+            newattrs.indent = normalizedIndentValue(node.attrs.overriddenIndentValue);
           } else {
-            newattrs.indent = styleProp.styles.isLevelbased
+            newattrs.indent = normalizedIndentValue(styleProp.styles.isLevelbased
               ? styleProp.styles.styleLevel
-              : styleProp.styles.indent;
+              : styleProp.styles.indent);
           }
         }
       }
@@ -1032,39 +1062,43 @@ function applyStyleEx(
     // entire remove-all-marks + re-add cycle. This is the biggest win on
     // initial document load where nodes are already correctly styled.
     const expectedMarks = getCachedMarksByStyleName(styleName, state.schema);
-    if (shallowAttrsEqual(node.attrs, newattrs) && nodeAlreadyStyled(node, expectedMarks)) {
-      return tr;
+    const formattingUpToDate = shallowAttrsEqual(node.attrs, newattrs) && nodeAlreadyStyled(node, expectedMarks);
+    if (!formattingUpToDate) {
+      // Phase 2: remove existing marks and re-add style marks
+      // Issue fix: applied link is missing after applying a custom style.
+      tr = removeAllMarksExceptLink(startPos, endPos, tr);
+
+      formattingCommands.forEach((element) => {
+        // to set the marks for the node
+        if (
+          element.executeCustom &&
+          typeof element.executeCustom === 'function'
+        ) {
+          const returnVal = element.executeCustom(state, tr, startPos, endPos);
+          if (typeof returnVal != 'boolean') {
+            tr = returnVal;
+          }
+        }
+      });
+      const storedmarks = expectedMarks;
+      newattrs.id = null === newattrs.id ? '' : null;
+
+      tr = _setNodeAttribute(state, tr, startPos, endPos, newattrs);
+      (tr as Transaction).storedMarks = storedmarks;
     }
 
-    // Phase 2: remove existing marks and re-add style marks
-    // Issue fix: applied link is missing after applying a custom style.
-    tr = removeAllMarksExceptLink(startPos, endPos, tr);
+    // apply bold first word/sentence custom style
+    if (way === 1) {
+      tr = applyLineStyle(state, tr, node, startPos);
+    }
 
-    _commands.forEach((element) => {
-      // to set the marks for the node
-      if (
-        element.executeCustom &&
-        typeof element.executeCustom === 'function'
-      ) {
-        const returnVal = element.executeCustom(state, tr, startPos, endPos);
-        if (typeof returnVal != 'boolean') {
-          tr = returnVal;
-        }
+    indentCommands.forEach((element) => {
+      const returnVal = element.executeCustom(state, tr, startPos, endPos);
+      if (typeof returnVal != 'boolean') {
+        tr = returnVal;
       }
     });
-    const originalSelectionPos = state.selection?.from;
-    const storedmarks = expectedMarks;
-    newattrs.id = null === newattrs.id ? '' : null;
-
-    tr = _setNodeAttribute(state, tr, startPos, endPos, newattrs);
-    (tr as Transaction).storedMarks = storedmarks;
-    if (state.selection && !state.selection.empty) {
-      const newFrom = tr.mapping.map(state.selection.from);
-      const newTo = tr.mapping.map(state.selection.to);
-      (tr as Transaction).setSelection(TextSelection.create(tr.doc, newFrom, newTo));
-    } else if (originalSelectionPos) {
-      (tr as Transaction).setSelection(TextSelection.create(tr.doc, originalSelectionPos));
-    }
+    restoreSelectionAfterStyle(state, tr);
   } else {
     // No style — just remove marks (original behavior for clearing styles)
     tr = removeAllMarksExceptLink(startPos, endPos, tr);
@@ -1445,6 +1479,64 @@ export function getStyleLevel(styleName: string) {
 }
 
 // Need to change this function code duplicates with applyStyle()
+// Re-resolve a node's current position in the transaction's document.
+// Indentation commands restructure lists, which invalidates positions captured
+// before earlier nodes were processed. Untouched nodes keep object identity
+// across steps, so identity comparison recovers the correct position even when
+// the transaction mapping is imprecise across list reconstruction.
+export function findCurrentNodePosition(
+  tr: Transform,
+  node: Node,
+  pos: number
+): number | null {
+  const docSize = tr.doc.content.size;
+  if (pos >= 0 && pos <= docSize && tr.doc.nodeAt(pos) === node) {
+    return pos;
+  }
+  const mappedPos = tr.mapping.map(pos, 1);
+  if (
+    mappedPos >= 0 &&
+    mappedPos <= docSize &&
+    tr.doc.nodeAt(mappedPos) === node
+  ) {
+    return mappedPos;
+  }
+  let foundPos: number | null = null;
+  tr.doc.descendants((candidate, candidatePos) => {
+    if (candidate === node) {
+      foundPos = candidatePos;
+      return false;
+    }
+    return true;
+  });
+  return foundPos;
+}
+
+// Apply an operation to previously collected candidates in reverse document
+// order, re-resolving each node's position immediately before use. Reverse
+// order means restructuring of already-processed (later) content cannot shift
+// the positions of content still to be processed, and re-resolution covers
+// the remaining cases (such as nesting) where positions can still move.
+export function applyToNodesReversed(
+  tr: Transform,
+  candidates: Array<{ node: Node; pos: number }>,
+  apply: (tr: Transform, node: Node, pos: number) => Transform
+): Transform {
+  const ordered = [...candidates].sort((a, b) => b.pos - a.pos);
+  for (const candidate of ordered) {
+    const currentPos = findCurrentNodePosition(tr, candidate.node, candidate.pos);
+    if (currentPos === null) {
+      continue;
+    }
+    const currentNode = tr.doc.nodeAt(currentPos);
+    if (!currentNode) {
+      continue;
+    }
+    tr = apply(tr, currentNode, currentPos);
+  }
+  return tr;
+}
+
 export function applyLatestStyle(
   styleName: string,
   state: EditorState,
@@ -1467,8 +1559,6 @@ export function applyLatestStyle(
     way,
     opt
   );
-  // apply bold first word/sentence custom style
-  tr = applyLineStyle(state, tr, node, startPos);
   return tr;
 }
 
@@ -1641,21 +1731,36 @@ export function applyStyleToEachNode(
 ) {
   const way = 0;
   if (positions.length > 0) {
+    const cellCandidates: Array<{ node: Node; pos: number }> = [];
     positions.forEach(pos => {
       const node = tr.doc.nodeAt(pos);
-      findParagraphsInNode(node, pos, (paraNode, paraPos) => {
-        if (node && (paraNode.type.name === 'paragraph' || paraNode.type.name === 'enhanced_table_figure_notes')) {
-          tr = applyStyleForTableColumnCell(style, styleName, state, tr, paraNode, paraPos);
+      if (node) {
+        cellCandidates.push({ node, pos });
+      }
+    });
+    tr = applyToNodesReversed(tr, cellCandidates, (cellTr, cellNode, cellPos) => {
+      const paragraphCandidates: Array<{ node: Node; pos: number }> = [];
+      findParagraphsInNode(cellNode, cellPos, (paraNode, paraPos) => {
+        if (paraNode.type.name === 'paragraph' || paraNode.type.name === 'enhanced_table_figure_notes') {
+          paragraphCandidates.push({ node: paraNode, pos: paraPos });
         }
       });
+      return applyToNodesReversed(cellTr, paragraphCandidates, (paraTr, paraNode, paraPos) =>
+        applyStyleForTableColumnCell(style, styleName, state, paraTr, paraNode, paraPos)
+      );
     });
   }
   else {
+    const candidates: Array<{ node: Node; pos: number }> = [];
     tr.doc.nodesBetween(from, to, (node, startPos) => {
       if (node.type.name === 'paragraph') {
-        // Issue fix: When style applied to multiple paragraphs, some of the paragraph's objectId found in deletedObjectId's
-        tr = applyStyleEx(style, styleName, state, tr, node, startPos, to, way);
+        candidates.push({ node, pos: startPos });
       }
+    });
+    tr = applyToNodesReversed(tr, candidates, (currentTr, node, pos) => {
+      // Issue fix: When style applied to multiple paragraphs, some of the paragraph's objectId found in deletedObjectId's
+      const end = Math.min(pos + node.content.size, currentTr.doc.content.size);
+      return applyStyleEx(style, styleName, state, currentTr, node, pos, end, way);
     });
   }
 
@@ -1840,22 +1945,23 @@ export function updateDocument(
   styleName: string,
   style: Style
 ) {
-  const { doc } = state;
-  doc.descendants(function (child, pos) {
-    const contentLen = child.content.size;
+  const candidates: Array<{ node: Node; pos: number }> = [];
+  state.doc.descendants(function (child, pos) {
     if (haveEligibleChildren(child, styleName)) {
-      tr = applyLatestStyle(
-        child.attrs.styleName,
-        state,
-        tr,
-        child,
-        pos,
-        pos + contentLen + 1,
-        style
-      );
+      candidates.push({ node: child, pos });
     }
   });
-  return tr;
+  return applyToNodesReversed(tr, candidates, (currentTr, node, pos) =>
+    applyLatestStyle(
+      node.attrs.styleName,
+      state,
+      currentTr,
+      node,
+      pos,
+      pos + node.content.size + 1,
+      style
+    )
+  );
 }
 
 // [FS] IRAD-1223 2021-03-01

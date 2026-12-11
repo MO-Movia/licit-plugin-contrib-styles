@@ -14,6 +14,7 @@ import {
   applyStyleToEachNode,
   applyToNodesReversed,
   findCurrentNodePosition,
+  normalizedIndentValue,
 } from './CustomStyleCommand';
 import {
   getCustomStyleByName,
@@ -895,7 +896,7 @@ export function setNodeAttrs(nextLineStyleName, newattrs) {
     const nextLineStyle = getCustomStyleByName(nextLineStyleName);
     if (nextLineStyle?.styles) {
       newattrs.styleName = nextLineStyleName;
-      newattrs.indent = nextLineStyle.styles.indent;
+      newattrs.indent = normalizedIndentValue(nextLineStyle.styles.indent);
       newattrs.align = nextLineStyle.styles.align;
       if (newattrs.innerLink) {
         newattrs.innerLink = null;
@@ -1341,4 +1342,3 @@ function removeResolvedHangingIndentAnchors(tr, state, pos) {
     TextSelection.create(tr.doc, mappedSelection)
   );
 }
-

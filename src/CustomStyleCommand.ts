@@ -840,11 +840,11 @@ function applyCommandAttrs(
     newattrs.paragraphSpacingBefore = styleProp.styles.paragraphSpacingBefore || null;
   } else if (element instanceof IndentCommand) {
     if (node?.attrs?.overriddenIndent) {
-      newattrs.indent = node.attrs.overriddenIndentValue;
+      newattrs.indent = paragraphIndentValue(node.attrs.indent, node.attrs.overriddenIndentValue);
     } else if (styleProp.styles.isLevelbased) {
-      newattrs.indent = styleProp.styles.styleLevel;
+      newattrs.indent = paragraphIndentValue(node.attrs.indent, styleProp.styles.styleLevel);
     } else {
-      newattrs.indent = styleProp.styles.indent;
+      newattrs.indent = paragraphIndentValue(node.attrs.indent, styleProp.styles.indent);
     }
   }
   return newattrs;
@@ -943,9 +943,18 @@ function nodeAlreadyStyled(node: Node, expectedMarks: Mark[]): boolean {
   return !hasTextChildren || allCorrect;
 }
 
-function normalizedIndentValue(value: unknown): unknown {
+export function normalizedIndentValue(value: unknown): unknown {
+  if (value == null || value === '') return value;
   const numericValue = Number(value);
   return Number.isFinite(numericValue) ? numericValue : value;
+}
+
+function paragraphIndentValue(current: unknown, desired: unknown): unknown {
+  const target = normalizedIndentValue(desired);
+  // A legacy string level must not become a tracked change just by reapplying its style.
+  return typeof current === 'string' && normalizedIndentValue(current) === target
+    ? current
+    : target;
 }
 
 function restoreSelectionAfterStyle(state: EditorState, tr: Transform) {
@@ -1048,9 +1057,9 @@ function applyStyleEx(
           // using the overriddenIndent property we can find indent style overrided or not
 
           if (String(node?.attrs?.overriddenIndent) === 'true') {
-            newattrs.indent = normalizedIndentValue(node.attrs.overriddenIndentValue);
+            newattrs.indent = paragraphIndentValue(node.attrs.indent, node.attrs.overriddenIndentValue);
           } else {
-            newattrs.indent = normalizedIndentValue(styleProp.styles.isLevelbased
+            newattrs.indent = paragraphIndentValue(node.attrs.indent, styleProp.styles.isLevelbased
               ? styleProp.styles.styleLevel
               : styleProp.styles.indent);
           }

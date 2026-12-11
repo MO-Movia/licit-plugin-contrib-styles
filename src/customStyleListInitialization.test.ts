@@ -50,11 +50,11 @@ const schema = new Schema({
   },
 });
 
-function paragraph(styleName: string, text: string, indent: number) {
+function paragraph(styleName: string, text: string, indent: number | string) {
   return schema.node('paragraph', { styleName, indent }, [schema.text(text)]);
 }
 
-function list(indent: number, styleName: string, text: string, paragraphIndent: number) {
+function list(indent: number, styleName: string, text: string, paragraphIndent: number | string) {
   return schema.node('ordered_list', { indent }, [
     schema.node('list_item', null, [paragraph(styleName, text, paragraphIndent)]),
   ]);
@@ -153,6 +153,47 @@ describe('custom-style initialization over multi-level ordered lists', () => {
     const documentNode = schema.node('doc', null, [
       list(1, 'level1', 'already correct', 1),
       paragraph('level1', 'tail', 1),
+    ]);
+    const state = EditorState.create({ schema, doc: documentNode });
+
+    const result = applyStylesTimeBatched(state, 0, 10000);
+
+    expect(result.tr.docChanged).toBe(false);
+    expect(result.tr.doc.toJSON()).toEqual(documentNode.toJSON());
+  });
+
+  it('does not rewrite legacy string paragraph indents when the style level is unchanged', () => {
+    const documentNode = schema.node('doc', null, [
+      list(2, 'level2', 'legacy list paragraph', '2'),
+      paragraph('level2', 'legacy plain paragraph', '2'),
+    ]);
+    const state = EditorState.create({ schema, doc: documentNode });
+
+    const result = applyStylesTimeBatched(state, 0, 10000);
+
+    expect(result.tr.docChanged).toBe(false);
+    expect(result.tr.doc.toJSON()).toEqual(documentNode.toJSON());
+  });
+
+  it('writes numeric paragraph indents when the style actually changes the level', () => {
+    const documentNode = schema.node('doc', null, [
+      paragraph('level2', 'outdated indent', '1'),
+    ]);
+    const state = EditorState.create({ schema, doc: documentNode });
+
+    const result = applyStylesTimeBatched(state, 0, 10000);
+
+    expect(result.tr.doc.firstChild.attrs.indent).toBe(2);
+  });
+
+  it('preserves an unchanged legacy overridden indent', () => {
+    const documentNode = schema.node('doc', null, [
+      schema.node('paragraph', {
+        styleName: 'level2',
+        indent: '2',
+        overriddenIndent: true,
+        overriddenIndentValue: '2',
+      }, [schema.text('overridden paragraph')]),
     ]);
     const state = EditorState.create({ schema, doc: documentNode });
 

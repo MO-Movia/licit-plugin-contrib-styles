@@ -26,7 +26,7 @@
   },
   "peerDependencies": {
     "@modusoperandi/licit-doc-attrs-step": "^1.0.2",
-    "@modusoperandi/licit-ui-commands": "^1.0.11",
+    "@modusoperandi/licit-ui-commands": "^1.1.4",
     "react": "^18.2.0",
     "react-dom": "^18.2.0"
   },
